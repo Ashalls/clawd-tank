@@ -1,15 +1,24 @@
 """Clawd Tank daemon — bridges Claude Code hooks to ESP32 via BLE."""
 
 import asyncio
-import fcntl
 import json
 import logging
 import os
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Optional, Protocol, runtime_checkable
+
+IS_WINDOWS = sys.platform == "win32"
+
+if IS_WINDOWS:
+    import msvcrt
+    fcntl = None  # type: ignore
+else:
+    import fcntl
+    msvcrt = None  # type: ignore
 
 from .ble_client import ClawdBleClient
 from .protocol import daemon_message_to_ble_payload, display_state_to_ble_payload, display_state_to_v1_payload
@@ -52,30 +61,87 @@ class DaemonObserver(Protocol):
     def on_notification_change(self, count: int) -> None: ...
 
 
+def _pid_alive(pid: int) -> bool:
+    if IS_WINDOWS:
+        import ctypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        h = ctypes.windll.kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION, False, pid
+        )
+        if not h:
+            return False
+        code = ctypes.c_ulong(0)
+        ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+        ctypes.windll.kernel32.CloseHandle(h)
+        return code.value == STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+def _terminate_pid(pid: int) -> bool:
+    if IS_WINDOWS:
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/F"],
+                check=False, capture_output=True,
+            )
+        except OSError:
+            return False
+        return True
+    try:
+        os.kill(pid, signal.SIGTERM)
+        return True
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+
+
 def _stop_existing_daemon() -> bool:
-    """Send SIGTERM to an existing daemon and wait for it to exit. Returns True if stopped."""
+    """Stop an existing daemon and wait for it to exit. Returns True if stopped."""
     if not PID_PATH.exists():
         return False
     try:
         pid = int(PID_PATH.read_text().strip())
     except (ValueError, OSError):
         return False
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return True  # already dead
-    except PermissionError:
+    if not _terminate_pid(pid):
         return False
     # Wait up to 3 seconds for it to release the lock
-    import time
     for _ in range(30):
-        try:
-            os.kill(pid, 0)  # check if still alive
-        except ProcessLookupError:
+        if not _pid_alive(pid):
             return True
         time.sleep(0.1)
     logger.warning("Existing daemon (PID %d) did not exit in time", pid)
     return False
+
+
+def _lock_fd_exclusive(fd: int) -> None:
+    """Acquire an exclusive non-blocking lock on an open file descriptor."""
+    if IS_WINDOWS:
+        os.lseek(fd, 0, os.SEEK_SET)
+        # LK_NBLCK locks 1 byte at the current position, non-blocking.
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_fd(fd: int) -> None:
+    if IS_WINDOWS:
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+    else:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
 
 
 def _acquire_lock(takeover: bool = False) -> int:
@@ -86,15 +152,21 @@ def _acquire_lock(takeover: bool = False) -> int:
     """
     LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(LOCK_PATH), os.O_CREAT | os.O_RDWR, 0o600)
+    # msvcrt.locking needs at least 1 byte in the file at the lock offset.
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if os.fstat(fd).st_size < 1:
+            os.write(fd, b"\0")
+    except OSError:
+        pass
+    try:
+        _lock_fd_exclusive(fd)
     except OSError:
         if takeover:
             logger.info("Stopping existing daemon to take over...")
             _stop_existing_daemon()
             # Retry the lock
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _lock_fd_exclusive(fd)
             except OSError:
                 os.close(fd)
                 print("Could not acquire lock after stopping existing daemon", file=sys.stderr)
@@ -545,6 +617,7 @@ class ClawdDaemon:
         await self._socket.stop()
         self._remove_pid()
         if self._lock_fd is not None:
+            _unlock_fd(self._lock_fd)
             os.close(self._lock_fd)
             self._lock_fd = None
 
@@ -615,8 +688,26 @@ class ClawdDaemon:
 
         if self._headless:
             loop = asyncio.get_running_loop()
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                loop.add_signal_handler(sig, lambda: asyncio.create_task(self._shutdown()))
+            if IS_WINDOWS:
+                # loop.add_signal_handler is unsupported on Windows ProactorEventLoop.
+                # Fall back to signal.signal, dispatching the coroutine via the loop.
+                shutdown_started = False
+
+                def _win_sig_handler(signum, frame):
+                    nonlocal shutdown_started
+                    if shutdown_started:
+                        return
+                    shutdown_started = True
+                    loop.call_soon_threadsafe(
+                        lambda: asyncio.create_task(self._shutdown())
+                    )
+
+                signal.signal(signal.SIGINT, _win_sig_handler)
+                if hasattr(signal, "SIGBREAK"):
+                    signal.signal(signal.SIGBREAK, _win_sig_handler)
+            else:
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    loop.add_signal_handler(sig, lambda: asyncio.create_task(self._shutdown()))
 
         await self._socket.start()
 

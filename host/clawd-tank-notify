@@ -3,6 +3,8 @@
 
 Reads hook payload from stdin, forwards to the Clawd Tank daemon.
 Starts the daemon if not running.
+
+Uses a Unix domain socket on POSIX, a localhost TCP socket on Windows.
 """
 
 import json
@@ -16,9 +18,33 @@ from pathlib import Path
 # Ensure clawd_tank_daemon package is importable
 sys.path.insert(0, str(Path(__file__).parent))
 
+IS_WINDOWS = sys.platform == "win32"
+
 CLAWD_DIR = Path.home() / ".clawd-tank"
 PID_PATH = CLAWD_DIR / "daemon.pid"
 SOCKET_PATH = CLAWD_DIR / "sock"
+PORT_PATH = CLAWD_DIR / "sock.port"
+
+
+def _pid_alive(pid: int) -> bool:
+    if IS_WINDOWS:
+        import ctypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        h = ctypes.windll.kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION, False, pid
+        )
+        if not h:
+            return False
+        code = ctypes.c_ulong(0)
+        ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+        ctypes.windll.kernel32.CloseHandle(h)
+        return code.value == STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
 
 
 def is_daemon_running() -> bool:
@@ -27,17 +53,35 @@ def is_daemon_running() -> bool:
         return False
     try:
         pid = int(PID_PATH.read_text().strip())
-        os.kill(pid, 0)  # Check if process exists
-        return True
-    except (ValueError, ProcessLookupError, PermissionError, OSError):
-        # Stale PID file
+    except (ValueError, OSError):
         PID_PATH.unlink(missing_ok=True)
         return False
+    if _pid_alive(pid):
+        return True
+    PID_PATH.unlink(missing_ok=True)
+    return False
 
 
 def start_daemon() -> None:
     """Start the daemon in the background."""
     CLAWD_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Remove stale rendezvous files from a previously-crashed daemon so the
+    # readiness check below waits for the *new* daemon, not the old one.
+    ready_path = PORT_PATH if IS_WINDOWS else SOCKET_PATH
+    ready_path.unlink(missing_ok=True)
+
+    popen_kwargs: dict = {}
+    if IS_WINDOWS:
+        # Detach so the daemon survives this hook process exiting.
+        DETACHED_PROCESS = 0x00000008
+        CREATE_NEW_PROCESS_GROUP = 0x00000200
+        CREATE_NO_WINDOW = 0x08000000
+        popen_kwargs["creationflags"] = (
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
 
     # Start daemon as a detached subprocess. The log file is opened in a
     # with block so it is closed promptly even if Popen raises.
@@ -47,12 +91,12 @@ def start_daemon() -> None:
             cwd=str(Path(__file__).parent),
             stdout=log_file,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            **popen_kwargs,
         )
 
-    # Wait for socket to appear
+    # Wait for the rendezvous file to appear (sock on POSIX, sock.port on Windows).
     for _ in range(50):  # 5 seconds max
-        if SOCKET_PATH.exists():
+        if ready_path.exists():
             return
         time.sleep(0.1)
 
@@ -60,21 +104,31 @@ def start_daemon() -> None:
 
 
 def send_to_daemon(payload: dict) -> None:
-    """Send a JSON message to the daemon via Unix socket."""
+    """Send a JSON message to the daemon via its hook socket."""
     from clawd_tank_daemon.protocol import hook_payload_to_daemon_message
 
     msg = hook_payload_to_daemon_message(payload)
     if msg is None:
         return  # Irrelevant hook event
 
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    if IS_WINDOWS:
+        try:
+            port = int(PORT_PATH.read_text().strip())
+        except (OSError, ValueError) as e:
+            print(f"Failed to read daemon port file: {e}", file=sys.stderr)
+            sys.exit(0)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        addr: tuple | str = ("127.0.0.1", port)
+    else:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        addr = str(SOCKET_PATH)
     try:
         sock.settimeout(3.0)
-        sock.connect(str(SOCKET_PATH))
+        sock.connect(addr)
         # Messages are newline-delimited so the server can use readline()
         # for a reliable message boundary.
         sock.sendall(json.dumps(msg).encode("utf-8") + b"\n")
-    except (ConnectionRefusedError, FileNotFoundError, socket.timeout) as e:
+    except (ConnectionRefusedError, FileNotFoundError, socket.timeout, OSError) as e:
         print(f"Failed to send to daemon: {e}", file=sys.stderr)
         # Exit 0: notifications are best-effort; a non-zero exit would
         # surface a noisy error in Claude Code for a non-critical failure.
